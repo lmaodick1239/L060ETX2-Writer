@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Package Project
+Comment=Create and verify the L060ETX2 Writer source ZIP in dist
+Icon=package-x-generic
+Exec=python3 -c "import runpy, sys; from pathlib import Path; from urllib.parse import unquote, urlparse; launcher = Path(unquote(urlparse(sys.argv[1]).path)); runpy.run_path(str(launcher.with_name('package_project.py')), run_name='__main__')" %k --pause
+Terminal=true
+Categories=Utility;

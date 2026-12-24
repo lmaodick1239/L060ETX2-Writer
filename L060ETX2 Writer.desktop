@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=L060ETX2 Writer
+Comment=Edit and play LED sign playlists
+Icon=video-display
+Exec=python3 -c "import os, sys; from pathlib import Path; from urllib.parse import unquote, urlparse; os.chdir(Path(unquote(urlparse(sys.argv[1]).path)).parent); os.execl('.venv/bin/python', '.venv/bin/python', 'gui.py')" %k
+Terminal=false
+Categories=Utility;
