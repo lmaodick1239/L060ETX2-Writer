@@ -199,9 +199,10 @@ class HanoverUdpAndLive7IntegrationTests(unittest.TestCase):
                     self.daily_snapshot = type("S", (), {"headlines": []})()
 
             class FakeOutput:
-                def __init__(self, host, key):
+                def __init__(self, host, key, **kwargs):
                     self.host = host
                     self.key = key
+                    self.kwargs = kwargs
                     self.latest = None
                     self.status = "Live7 connected   ·   584 Hz   ·   A"
                     self.hz = 584
@@ -279,9 +280,10 @@ class HanoverUdpAndLive7IntegrationTests(unittest.TestCase):
                     self.daily_snapshot = type("S", (), {"headlines": []})()
 
             class FakeOutput:
-                def __init__(self, host, key):
+                def __init__(self, host, key, **kwargs):
                     self.host = host
                     self.key = key
+                    self.kwargs = kwargs
                     self.latest = None
                     self.status = "Live7 connected   ·   584 Hz   ·   A"
                     self.hz = 584

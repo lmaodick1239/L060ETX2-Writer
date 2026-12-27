@@ -569,6 +569,111 @@ class WriterTests(unittest.TestCase):
                 p.join(2)
                 self.assertEqual(p.error, "")
 
+    def test_player_autoreconnect_respects_cooldown_and_resumes_output(self):
+        import time
+        from unittest.mock import patch
+
+        writes = []
+        attempts = []
+
+        class FlakySerial:
+            def __init__(self, fail_on_write=False):
+                self.fail_on_write = fail_on_write
+                self.closed = False
+
+            def write(self, data):
+                if self.fail_on_write:
+                    raise OSError("USB cable unplugged")
+                writes.append(data)
+                return len(data)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.closed = True
+                return False
+
+        def open_serial(*args, **kwargs):
+            attempts.append(time.monotonic())
+            if len(attempts) == 1:
+                return FlakySerial(fail_on_write=True)
+            if len(attempts) == 2:
+                raise OSError("Port busy")
+            return FlakySerial(fail_on_write=False)
+
+        cfg = Settings(usb=True, device="/dev/fake-tty", udp=False, listen=False,
+                       autoreconnect=True, reconnect_cooldown=0.1)
+        frame = Image.new("1", (144, 16), 1)
+        with patch("playback.serial.Serial", side_effect=open_serial):
+            p = Player(cfg)
+            p.actions.put(("hold", frame))
+            p.start()
+            try:
+                deadline = time.monotonic() + 2.0
+                while not writes and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(len(writes), 1)
+                self.assertEqual(len(attempts), 3)
+                # Cooldown enforced between consecutive reconnect attempts
+                self.assertGreaterEqual(attempts[1] - attempts[0], 0.08)
+                self.assertGreaterEqual(attempts[2] - attempts[1], 0.08)
+                self.assertEqual(p.error, "")
+            finally:
+                p.stop.set()
+                p.join(2)
+        self.assertEqual(p.error, "")
+
+    def test_player_no_autoreconnect_exits_on_disconnect(self):
+        from unittest.mock import patch
+
+        cfg = Settings(usb=True, device="/dev/fake-tty", udp=False, listen=False,
+                       autoreconnect=False, reconnect_cooldown=5)
+        with patch("playback.serial.Serial", side_effect=OSError("Device gone")):
+            p = Player(cfg)
+            p.start()
+            p.join(2)
+        self.assertFalse(p.is_alive())
+        self.assertIn("Device gone", p.error)
+
+    def test_player_stop_cancels_reconnect_cooldown_cleanly(self):
+        import time
+        from unittest.mock import patch
+
+        cfg = Settings(usb=True, device="/dev/fake-tty", udp=False, listen=False,
+                       autoreconnect=True, reconnect_cooldown=60)
+        with patch("playback.serial.Serial", side_effect=OSError("Disconnected")):
+            p = Player(cfg)
+            p.start()
+            deadline = time.monotonic() + 1.0
+            while "Reconnecting in" not in p.state[0] and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertIn("Reconnecting in", p.state[0])
+            p.stop.set()
+            p.join(1.0)
+        self.assertFalse(p.is_alive())
+        self.assertEqual(p.error, "")
+
+    def test_connections_dialog_autoreconnect_settings(self):
+        from PySide6.QtWidgets import QApplication
+        import gui
+
+        app = QApplication.instance() or QApplication([])
+        cfg = Settings(autoreconnect=True, reconnect_cooldown=12)
+        dlg = gui.Connections(None, cfg)
+        self.assertTrue(dlg.inputs["autoreconnect"].isChecked())
+        self.assertEqual(dlg.inputs["reconnect_cooldown"].value(), 12)
+        self.assertTrue(dlg.inputs["reconnect_cooldown"].isEnabled())
+        dlg.inputs["autoreconnect"].setChecked(False)
+        self.assertFalse(dlg.inputs["reconnect_cooldown"].isEnabled())
+        dlg.inputs["autoreconnect"].setChecked(True)
+        dlg.inputs["reconnect_cooldown"].setValue(25)
+        dlg.accept()
+        self.assertTrue(dlg.cfg.autoreconnect)
+        self.assertEqual(dlg.cfg.reconnect_cooldown, 25)
+        dlg.deleteLater()
+        app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

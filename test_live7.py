@@ -621,3 +621,216 @@ class Live7V3Tests(unittest.TestCase):
         self.assertEqual(out.sends, 1)
         self.assertEqual(len(v3_sock.sent), 2)  # HELLO + 1 FRAME, zero KEEPs!
         self.assertTrue(v3_sock.closed)
+
+    def test_output_autoreconnect_respects_cooldown_and_resends(self):
+        import time
+
+        class FakeStream(Socket):
+            def __init__(self, replies):
+                super().__init__(replies, chunk=64)
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+                return False
+
+        nonce3 = b"Q7L3" + pack("<IIHBB", 1, 1000, 584, 0, 0)
+        ok3 = pack("<II", 1, 0x00010000)
+        # First connection drops after handshake (EOF on first frame reply),
+        # second connection attempt fails with OSError, third succeeds.
+        s_drop = FakeStream([nonce3, b""])
+        s_ok = FakeStream([nonce3, ok3])
+        attempts = []
+
+        def connect(*args, **kwargs):
+            attempts.append(time.monotonic())
+            if len(attempts) == 1:
+                return s_drop
+            if len(attempts) == 2:
+                raise OSError("Network unreachable")
+            return s_ok
+
+        with TemporaryDirectory() as tmp:
+            kpath = Path(tmp) / "pairing.bin"
+            kpath.write_bytes(KEY)
+            with patch("live7.socket.create_connection", side_effect=connect):
+                out = wire.Output("192.168.0.59", str(kpath), "play",
+                                  autoreconnect=True, reconnect_cooldown=0.1)
+                out.latest_v3 = ("frame", bytes(1536), 0, 8, False)
+                out.start()
+                try:
+                    deadline = time.monotonic() + 2.0
+                    while out.sends < 1 and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertEqual(out.sends, 1)
+                    self.assertGreaterEqual(len(attempts), 3)
+                    # Cooldown enforced before retrying after disconnect
+                    self.assertGreaterEqual(attempts[-1] - attempts[-2], 0.08)
+                finally:
+                    out.stop.set()
+                    out.join(1.0)
+        self.assertTrue(s_drop.closed)
+        self.assertTrue(s_ok.closed)
+
+    def test_output_stop_cancels_reconnect_cooldown(self):
+        import time
+
+        with TemporaryDirectory() as tmp:
+            kpath = Path(tmp) / "pairing.bin"
+            kpath.write_bytes(KEY)
+            with patch("live7.socket.create_connection", side_effect=OSError("Board offline")):
+                out = wire.Output("192.168.0.59", str(kpath), "play",
+                                  autoreconnect=True, reconnect_cooldown=60)
+                out.start()
+                deadline = time.monotonic() + 1.0
+                while "Reconnecting in" not in out.status and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertIn("Reconnecting in", out.status)
+                out.stop.set()
+                out.join(1.0)
+        self.assertFalse(out.is_alive())
+        self.assertEqual(out.status, "Stopped")
+
+    def test_board_dialog_persists_autoreconnect_settings(self):
+        from PySide6.QtCore import QSettings
+        from PySide6.QtWidgets import QApplication
+        import live7_editor
+
+        app = QApplication.instance() or QApplication([])
+        with TemporaryDirectory() as tmp:
+            ini = str(Path(tmp) / "settings.ini")
+            settings = QSettings(ini, QSettings.Format.IniFormat)
+
+            class DummyParent(live7_editor.QWidget):
+                pass
+
+            parent = DummyParent()
+            parent.settings = settings
+            dlg = live7_editor.BoardDialog(parent)
+            self.assertTrue(dlg.autoreconnect.isChecked())
+            self.assertEqual(dlg.reconnect_cooldown.value(), 5)
+            dlg.autoreconnect.setChecked(False)
+            self.assertFalse(dlg.reconnect_cooldown.isEnabled())
+            dlg.autoreconnect.setChecked(True)
+            dlg.reconnect_cooldown.setValue(18)
+            dlg.done(live7_editor.QDialog.DialogCode.Accepted)
+            self.assertEqual(settings.value("live7/autoreconnect"), True)
+            self.assertEqual(int(settings.value("live7/reconnect_cooldown")), 18)
+            dlg.deleteLater()
+            parent.deleteLater()
+            app.processEvents()
+
+    def test_auto_scroll_seconds_for_left_right_ticker_and_v3(self):
+        import math
+        from struct import unpack_from
+
+        now = datetime(2026, 12, 27, 18, 0, 0)
+        text = "Long scrolling announcement message"
+        tile_w = display.lettering(text, 16).width
+
+        # Left and Right scrolling regions compute off-screen travel (r.w + tile.width) / speed.
+        for effect in ("Left", "Right"):
+            page = content.Page(
+                "Scroll",
+                seconds=5,
+                regions=[content.Region(text=text, effect=effect, speed=20, x=0, y=0, w=128, h=16)],
+                ticker="Off",
+                auto_scroll_seconds=True,
+            )
+            self.assertTrue(content.has_horizontal_scroll(page))
+            expected_speed = (min(20.0, 584 / content._px_speed_to_scans(20, 584))
+                              if effect == "Left" else 20.0)
+            expected = math.ceil((128 + tile_w) / expected_speed)
+            self.assertEqual(content.page_seconds(page, now=now, hz=584), expected)
+            # At t=0 text is just off the entry edge (blank), midway it is visible, and at t=travel it is off-screen.
+            self.assertIsNone(content.render(page, 0, now=now).getbbox())
+            self.assertIsNotNone(content.render(page, 2.0, now=now).getbbox())
+
+        # Ticker scrolling also computes off-screen time when auto_scroll_seconds is enabled.
+        ticker_page = content.Page(
+            "Ticker",
+            seconds=5,
+            regions=[content.Region(text="12:00", effect="Static", h=16)],
+            ticker="Text",
+            message=text,
+            scans=10,
+            auto_scroll_seconds=True,
+        )
+        self.assertTrue(content.has_horizontal_scroll(ticker_page))
+        expected_ticker = math.ceil((128 + tile_w) / (584 / 10))
+        self.assertEqual(content.page_seconds(ticker_page, now=now, hz=584), expected_ticker)
+
+        # Save/load round-trip preserves auto_scroll_seconds.
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "auto.live7.json"
+            content.save(path, [page, ticker_page])
+            loaded = content.load(path)
+            self.assertTrue(loaded[0].auto_scroll_seconds)
+            self.assertTrue(loaded[1].auto_scroll_seconds)
+
+        # compile_playlist_v3 uses the computed auto-scroll duration for hold_ms.
+        left_page = content.Page(
+            "Left",
+            seconds=3,
+            regions=[content.Region(text=text, effect="Left", speed=20, x=0, y=0, w=128, h=16)],
+            ticker="Off",
+            auto_scroll_seconds=True,
+        )
+        static_page = content.Page("Static", seconds=4, regions=[content.Region(text="OK", h=32)], ticker="Off")
+        prog = content.compile_playlist_v3([left_page, static_page], now=now, hz=584)
+        self.assertIsNotNone(prog)
+        body = prog.build()
+        self.assertEqual(body[0], wire.CMD_SCROLL)
+        _, _, _, _, _, _, hold_ms = unpack_from("<BBBBBHH", body, 0)
+        self.assertEqual(hold_ms, content.page_seconds(left_page, now=now, hz=584) * 1000)
+
+    def test_live7_editor_auto_scroll_checkbox_visibility_and_timing(self):
+        from PySide6.QtCore import QSettings
+        from PySide6.QtWidgets import QApplication, QWidget
+        import live7_editor
+
+        app = QApplication.instance() or QApplication([])
+        with TemporaryDirectory() as tmp:
+            class FakeMain(QWidget):
+                def __init__(self):
+                    super().__init__()
+                    self.settings = QSettings(str(Path(tmp) / "settings.ini"), QSettings.Format.IniFormat)
+                    self.list = type("P", (), {"name": "Test", "pages": [], "daily": None})()
+                    self.daily_snapshot = type("S", (), {"headlines": []})()
+
+            main = FakeMain()
+            editor = live7_editor.Live7Editor(main)
+            try:
+                # Start with a Static page with no ticker: checkbox hidden, manual seconds enabled.
+                editor.pages = [content.Page("Static", seconds=9, regions=[content.Region(text="Hello", effect="Static", h=32)], ticker="Off")]
+                editor.refresh_pages(0)
+                self.assertTrue(editor.auto_scroll_seconds.isHidden())
+                self.assertTrue(editor.seconds.isEnabled())
+                self.assertEqual(editor.seconds.value(), 9)
+
+                # Switching region to Right makes the checkbox visible; ticking locks seconds to computed scroll time.
+                editor.inputs["effect"].setCurrentText("Right")
+                self.assertFalse(editor.auto_scroll_seconds.isHidden())
+                editor.auto_scroll_seconds.setChecked(True)
+                self.assertTrue(editor.page.auto_scroll_seconds)
+                self.assertFalse(editor.seconds.isEnabled())
+                expected = content.page_seconds(editor.page)
+                self.assertEqual(editor.seconds.value(), expected)
+                self.assertIn("(auto)", editor.page_list.currentItem().text())
+
+                # Unticking restores manual seconds (9).
+                editor.auto_scroll_seconds.setChecked(False)
+                self.assertTrue(editor.seconds.isEnabled())
+                self.assertEqual(editor.seconds.value(), 9)
+                self.assertEqual(editor.page.seconds, 9)
+            finally:
+                editor.dirty = False
+                editor.close()
+                main.deleteLater()
+                app.processEvents()

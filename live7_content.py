@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from functools import lru_cache
 import json
+import math
 from pathlib import Path
 import re
 
@@ -54,6 +55,7 @@ class Page:
     message: str = "Welcome aboard"
     color: str = "Yellow"
     scans: int = 10
+    auto_scroll_seconds: bool = False
 
     @property
     def height(self):
@@ -86,6 +88,7 @@ def validate(pages):
         raise ValueError("At least one page is required")
     for p in pages:
         if (not isinstance(p.name, str) or type(p.seconds) is not int or not 1 <= p.seconds <= 86400
+                or not isinstance(p.auto_scroll_seconds, bool)
                 or p.ticker not in TICKERS or p.color not in COLORS or type(p.scans) is not int
                 or not 0 <= p.scans <= 255 or not isinstance(p.message, str)
                 or len(p.message) > 4096 or not p.regions):
@@ -129,13 +132,69 @@ def rgb(color):
     return tuple(255 if mask & bit else 0 for bit in (1, 2, 4))
 
 
-def timed_page(pages, elapsed):
-    elapsed %= sum(page.seconds for page in pages)
-    for page in pages:
-        if elapsed < page.seconds:
+def timed_page(pages, elapsed, durations=None):
+    secs = [max(1, d) for d in durations] if durations is not None else [page.seconds for page in pages]
+    elapsed %= sum(secs)
+    for page, dur in zip(pages, secs):
+        if elapsed < dur:
             return page, elapsed
-        elapsed -= page.seconds
+        elapsed -= dur
     return pages[0], 0
+
+
+def has_horizontal_scroll(page):
+    """Return True if the page has any Left/Right scrolling region or an active ticker."""
+    return page.ticker != "Off" or any(r.effect in ("Left", "Right") for r in page.regions)
+
+
+def scroll_offscreen_seconds(page, now=None, daily=(), headlines=(), *,
+                             snapshot=None, daily_config=None, hz=584, paused=False):
+    """Return seconds for all Left/Right scrolls (and ticker) on `page` to scroll off-screen, or None."""
+    now = now or datetime.now()
+    durations = []
+    for r in page.regions:
+        if r.effect not in ("Left", "Right"):
+            continue
+        speed = float(max(1, r.speed))
+        if (r.effect == "Left" and page.ticker == "Off"
+                and r.x == 0 and r.w == 128 and (r.y, r.h) in ((0, 32), (0, 16), (16, 16))):
+            scans = _px_speed_to_scans(r.speed, hz)
+            speed = min(speed, max(60, hz) / scans)
+        if r.source == "Daily" and r.daily_filter == "Reminder" and daily_config is not None:
+            items = _scrolling_reminders(daily, daily_config, now)
+            if items:
+                if r.daily_index > len(items):
+                    tiles = [display.lettering("No reminder", r.h)]
+                else:
+                    tiles = [
+                        display.lettering(_apply_pattern(r.pattern, text, {"index": i, "count": len(items)}), r.h)
+                        for i, text in enumerate(items, 1) if not r.daily_index or r.daily_index == i
+                    ]
+                durations.append(math.ceil(sum(r.w + t.width for t in tiles) / speed))
+                continue
+        tile = _source_tile(r, now, 0, daily, snapshot=snapshot, daily_config=daily_config)
+        durations.append(math.ceil((r.w + tile.width) / speed))
+    if page.ticker != "Off" and not paused and page.scans > 0:
+        message = page.message if page.ticker == "Text" else "   ·   ".join(headlines) or "Waiting for headlines"
+        tile = display.lettering(message[:4096], 16)
+        ticker_speed = max(60, hz) / page.scans
+        durations.append(math.ceil((SIZE[0] + tile.width) / ticker_speed))
+    if not durations:
+        return None
+    return max(1, min(86400, max(durations)))
+
+
+def page_seconds(page, now=None, daily=(), headlines=(), *,
+                 snapshot=None, daily_config=None, hz=584, paused=False):
+    """Return effective page duration in seconds, using scroll-off-screen time when enabled."""
+    if page.auto_scroll_seconds:
+        auto = scroll_offscreen_seconds(
+            page, now=now, daily=daily, headlines=headlines,
+            snapshot=snapshot, daily_config=daily_config, hz=hz, paused=paused,
+        )
+        if auto is not None:
+            return auto
+    return page.seconds
 
 
 def _fit_mono(tile, size):
@@ -369,7 +428,7 @@ def _scrolling_reminders(daily, config, now):
     return items
 
 
-def _region_tile_and_phase(r, now, elapsed, daily, *, snapshot=None, daily_config=None):
+def _region_tile_and_phase(r, now, elapsed, daily, *, snapshot=None, daily_config=None, offscreen_scroll=False):
     phase = int(elapsed * r.speed)
     if (r.source == "Daily" and r.daily_filter == "Reminder"
             and r.effect in ("Left", "Right") and daily_config is not None):
@@ -380,7 +439,7 @@ def _region_tile_and_phase(r, now, elapsed, daily, *, snapshot=None, daily_confi
             tiles = [display.lettering(_apply_pattern(r.pattern, text, {"index": i, "count": len(items)}), r.h)
                      for i, text in enumerate(items, 1) if not r.daily_index or r.daily_index == i]
             # Advance only after a full pass, starting each new line at its own origin.
-            periods = [max(r.w, tile.width) + 10 for tile in tiles]
+            periods = [(r.w + tile.width) if offscreen_scroll else (max(r.w, tile.width) + 10) for tile in tiles]
             phase %= sum(periods)
             for tile, period in zip(tiles, periods):
                 if phase < period:
@@ -517,17 +576,26 @@ def render(page, elapsed, now=None, daily=(), *, snapshot=None, daily_config=Non
     now = now or datetime.now()
     frame = Image.new("RGB", SIZE)
     for r in page.regions:
-        tile, phase = _region_tile_and_phase(r, now, elapsed, daily, snapshot=snapshot, daily_config=daily_config)
+        tile, phase = _region_tile_and_phase(
+            r, now, elapsed, daily, snapshot=snapshot, daily_config=daily_config,
+            offscreen_scroll=page.auto_scroll_seconds,
+        )
         base_x = {"Left": 0, "Center": (r.w-tile.width)//2, "Right": r.w-tile.width}[r.align]
         base_y = (r.h-tile.height)//2
         layer = Image.new("RGB", (r.w, r.h))
         color = rgb(r.color)
         if r.effect in ("Left", "Right"):
-            period = max(r.w, tile.width) + 10
-            offset = phase % period
-            x = -offset if r.effect == "Left" else r.w - tile.width + offset
-            _paste(layer, tile, x, base_y, color)
-            _paste(layer, tile, x + (period if r.effect == "Left" else -period), base_y, color)
+            if page.auto_scroll_seconds:
+                period = r.w + tile.width
+                offset = phase % period
+                x = r.w - offset if r.effect == "Left" else -tile.width + offset
+                _paste(layer, tile, x, base_y, color)
+            else:
+                period = max(r.w, tile.width) + 10
+                offset = phase % period
+                x = -offset if r.effect == "Left" else r.w - tile.width + offset
+                _paste(layer, tile, x, base_y, color)
+                _paste(layer, tile, x + (period if r.effect == "Left" else -period), base_y, color)
         elif r.effect == "Up":
             _paste(layer, tile, base_x, max(base_y, r.h - phase), color)
         elif r.effect == "Down":
@@ -707,7 +775,10 @@ def compile_playlist_v3(pages, now=None, daily=(), headlines=(), *, snapshot=Non
     prog = Program(repeat=1 if single else 0)
     try:
         for p in pages:
-            hold_ms = HOLD_FOREVER if single else p.seconds * 1000
+            dur = page_seconds(p, now=now, daily=daily, headlines=headlines,
+                               snapshot=snapshot, daily_config=daily_config,
+                               hz=hz, paused=paused)
+            hold_ms = HOLD_FOREVER if single else dur * 1000
             ok = _append_page_v3(prog, p, now, daily, headlines, snapshot=snapshot,
                                  daily_config=daily_config, hz=hz, paused=paused,
                                  hold_ms=hold_ms, allow_fallback_static=allow_fallback_static)

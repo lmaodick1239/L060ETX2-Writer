@@ -32,6 +32,8 @@ class Settings:
     incoming: int = 1486
     fallback: int = 5
     loop: bool = True
+    autoreconnect: bool = True
+    reconnect_cooldown: int = 5
 
 
 def _build_static_batch_commands(page, start_elapsed, online, luxlite_limit=False):
@@ -108,34 +110,65 @@ class Player(Thread):
         self.online = {}
         self.count = self.invalid = 0
 
+    def _reset_transport_state(self):
+        self.rx = self.tx = self.usb = None
+        self.pending = None
+        self.ready = 0
+        self.last = None
+        self.native_sent = False
+        self.native_until = 0
+        self.native_seconds = 0
+        self.batch_truncated = False
+        self.next_frame = 0
+
     def run(self):
         cfg = self.cfg
         try:
-            with ExitStack() as stack:
-                if not (cfg.usb or cfg.udp):
-                    raise ValueError("Enable at least one output")
-                if cfg.udp and cfg.udp_protocol not in UDP_PROTOCOLS:
-                    raise ValueError(f"Unsupported UDP protocol: {cfg.udp_protocol}")
-                if cfg.listen:
-                    self.rx = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
-                    self.rx.bind((cfg.bind, cfg.incoming))
-                    self.rx.setblocking(False)
-                if cfg.udp:
-                    self.target = (socket.gethostbyname(cfg.host), cfg.port)
-                    self.tx = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
-                if cfg.usb:
-                    self.usb = stack.enter_context(serial.Serial(cfg.device, cfg.baud, timeout=0,
-                                                                write_timeout=2))
-                self.tick = monotonic()
-                self.next_frame = 0
-                while not self.stop.is_set():
-                    self.step(monotonic())
-                    delay = .005
-                    if not self.override and self.next_frame:
-                        delay = min(delay, max(0, self.next_frame - monotonic()))
-                    if self.pending is not None:
-                        delay = min(delay, max(0, self.ready - monotonic()))
-                    self.stop.wait(delay)
+            if not (cfg.usb or cfg.udp):
+                raise ValueError("Enable at least one output")
+            if cfg.udp and cfg.udp_protocol not in UDP_PROTOCOLS:
+                raise ValueError(f"Unsupported UDP protocol: {cfg.udp_protocol}")
+            cooldown = max(0.0, float(cfg.reconnect_cooldown))
+            while not self.stop.is_set():
+                try:
+                    with ExitStack() as stack:
+                        if cfg.listen:
+                            self.rx = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+                            self.rx.bind((cfg.bind, cfg.incoming))
+                            self.rx.setblocking(False)
+                        if cfg.udp:
+                            self.target = (socket.gethostbyname(cfg.host), cfg.port)
+                            self.tx = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+                        if cfg.usb:
+                            self.usb = stack.enter_context(serial.Serial(cfg.device, cfg.baud, timeout=0,
+                                                                        write_timeout=2))
+                        self.tick = monotonic()
+                        self.next_frame = 0
+                        while not self.stop.is_set():
+                            self.step(monotonic())
+                            delay = .005
+                            if not self.override and self.next_frame:
+                                delay = min(delay, max(0, self.next_frame - monotonic()))
+                            if self.pending is not None:
+                                delay = min(delay, max(0, self.ready - monotonic()))
+                            self.stop.wait(delay)
+                        return
+                except OSError as exc:
+                    self._reset_transport_state()
+                    msg = str(exc) or type(exc).__name__
+                    if not cfg.autoreconnect or self.stop.is_set():
+                        self.error = msg
+                        return
+                    deadline = monotonic() + cooldown
+                    while not self.stop.is_set():
+                        left = deadline - monotonic()
+                        if left <= 0:
+                            break
+                        self.state = (f"Disconnected ({msg})   ·   Reconnecting in {int(left + 0.999)} s…",
+                                      self.image, bool(self.override))
+                        self.stop.wait(min(0.2, left))
+                    if not self.stop.is_set():
+                        self.state = ("Reconnecting…", self.image, bool(self.override))
         except Exception as exc:
             self.error = str(exc) or type(exc).__name__
 

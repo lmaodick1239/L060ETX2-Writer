@@ -557,10 +557,13 @@ def scan_network(hint="", *, port=PORT, timeout=0.6, workers=64, stop=None,
 class Output(Thread):
     """Board output worker. Auto-detects Live7 v3 (upload-only-on-change) and falls back to v2."""
 
-    def __init__(self, host, path, operation="play", *, password="", value=None):
+    def __init__(self, host, path, operation="play", *, password="", value=None,
+                 autoreconnect=False, reconnect_cooldown=5):
         super().__init__(daemon=True)
         self.host, self.path, self.operation = host, path, operation
         self.password, self.value = password, value
+        self.autoreconnect = bool(autoreconnect)
+        self.reconnect_cooldown = max(0.0, float(reconnect_cooldown))
         self.stop = Event()
         self.latest = None      # (frame_1536, Ticker | None) for v2 & v3 fallback
         self.latest_v3 = None   # Program | ("frame", frame_1536, fx, speed, clear)
@@ -691,22 +694,39 @@ class Output(Thread):
                 return
 
             # operation == "play": auto-detect Q7L3 (upload-only-on-change) -> Q7L2 (streaming)
-            stream, session, ver = _open_session(host, key, timeout=2)
-            self.protocol = ver
-            self.hz = session.refresh
-            if ver == 3:
-                self.status = f"Live7 v3 connected   ·   {self.hz} Hz   ·   Upload-on-change"
-                self._run_v3_loop(host, key, stream, session)
-                return
+            while not self.stop.is_set():
+                try:
+                    stream, session, ver = _open_session(host, key, timeout=2)
+                    self.protocol = ver
+                    self.hz = session.refresh
+                    if ver == 3:
+                        self.status = f"Live7 v3 connected   ·   {self.hz} Hz   ·   Upload-on-change"
+                        self._run_v3_loop(host, key, stream, session)
+                        return
 
-            with stream:
-                while not self.stop.is_set():
-                    current = self.latest
-                    if current:
-                        session.update(*current)
-                        self.status = f"Live7 v2 connected   ·   {self.hz} Hz   ·   {session.view}"
-                    self.stop.wait(.02)
-                self.status = "Stopped   ·   Board returned to the stored Plus program."
+                    with stream:
+                        while not self.stop.is_set():
+                            current = self.latest
+                            if current:
+                                session.update(*current)
+                                self.status = f"Live7 v2 connected   ·   {self.hz} Hz   ·   {session.view}"
+                            self.stop.wait(.02)
+                        self.status = "Stopped   ·   Board returned to the stored Plus program."
+                        return
+                except OSError as error:
+                    if not self.autoreconnect or self.stop.is_set():
+                        self.status = f"Disconnected   ·   {error}"
+                        return
+                    deadline = monotonic() + self.reconnect_cooldown
+                    while not self.stop.is_set():
+                        left = deadline - monotonic()
+                        if left <= 0:
+                            break
+                        self.status = f"Disconnected ({error})   ·   Reconnecting in {int(left + 0.999)} s…"
+                        self.stop.wait(min(0.2, left))
+                    if not self.stop.is_set():
+                        self.status = "Reconnecting…"
+            self.status = "Stopped"
         except (OSError, ValueError) as error:
             self.status = f"Disconnected   ·   {error}"
         finally:

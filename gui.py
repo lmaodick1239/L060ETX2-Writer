@@ -92,6 +92,10 @@ class Connections(QDialog):
         add("fallback", "Untimed static hold", spin(1, 3600, suffix=" s"))
         add("loop", "", QCheckBox("Keep repeat 0 looping until replaced or released"))
         form.addRow(label("Unchecked plays repeat 0 once. Encoded waits are preserved.", "hint"))
+        add("autoreconnect", "", QCheckBox("Auto-reconnect when disconnected"))
+        add("reconnect_cooldown", "Reconnect cooldown", spin(1, 3600, suffix=" s"))
+        self.inputs["reconnect_cooldown"].setEnabled(self.inputs["autoreconnect"].isChecked())
+        self.inputs["autoreconnect"].toggled.connect(self.inputs["reconnect_cooldown"].setEnabled)
         flags = QDialogButtonBox.StandardButton
         actions = QDialogButtonBox(flags.Save | flags.Cancel)
         actions.accepted.connect(self.accept)
@@ -121,6 +125,8 @@ class Connections(QDialog):
                 raise ValueError("Enter a UDP destination.")
             if cfg.udp_protocol not in UDP_PROTOCOLS:
                 raise ValueError("Select a valid UDP protocol.")
+            if cfg.reconnect_cooldown < 1:
+                raise ValueError("Reconnect cooldown must be at least 1 second.")
         except ValueError as exc:
             QMessageBox.warning(self, "Check connections", str(exc))
             return
@@ -208,6 +214,11 @@ class Window(QWidget):
         saved.pop("fps", None)  # Older versions stored a manual frame limit.
         if saved.get("udp_protocol") not in UDP_PROTOCOLS:
             saved.pop("udp_protocol", None)
+        if "reconnect_cooldown" in saved:
+            try:
+                saved["reconnect_cooldown"] = max(1, min(3600, int(saved["reconnect_cooldown"])))
+            except (TypeError, ValueError):
+                saved.pop("reconnect_cooldown", None)
         self.cfg = Settings(**saved)
         self.live7 = None
         self.path = None
