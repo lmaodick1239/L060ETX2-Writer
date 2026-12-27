@@ -1,4 +1,10 @@
+from configparser import ConfigParser
+import os
 from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -8,6 +14,31 @@ from package_project import package
 
 
 class PackageTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux desktop launcher")
+    def test_desktop_packages_without_a_terminal(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder) / "Writer project"
+            root.mkdir()
+            for name in ("Package Project.desktop", "package_project.py"):
+                shutil.copy(Path(__file__).with_name(name), root)
+            launcher = root / "Package Project.desktop"
+            config = ConfigParser(interpolation=None)
+            config.read(launcher)
+            entry = config["Desktop Entry"]
+            # Xfce Terminal consumes Python's -c when KDE wraps this command.
+            self.assertFalse(entry.getboolean("Terminal"))
+            command = [launcher.as_uri() if arg == "%k" else arg for arg in shlex.split(entry["Exec"])]
+            notify = Path(folder) / "notify-send"
+            notify.write_text('#!/bin/sh\necho "$@" > "$NOTICE"\n')
+            notify.chmod(0o755)
+            notice = Path(folder) / "notice"
+            env = dict(os.environ, PATH=folder + os.pathsep + os.environ["PATH"], NOTICE=str(notice))
+            subprocess.run(command, cwd=folder, env=env, check=True, capture_output=True, timeout=10)
+            archive = root / "dist" / "L060ETX2_WRITER_project.zip"
+            with ZipFile(archive) as bundle:
+                self.assertIn("package_project.py", bundle.namelist())
+            self.assertIn(str(archive), notice.read_text())
+
     def test_project_contents_and_repeat_build(self):
         with TemporaryDirectory(prefix="Writer project ") as folder:
             root = Path(folder)

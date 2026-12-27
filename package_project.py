@@ -2,6 +2,7 @@
 """Create a verified source archive using only the Python standard library."""
 import os
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
@@ -50,12 +51,22 @@ def package(root=ROOT):
     return destination
 
 
+def report(message, *, error=False):
+    print(message, file=sys.stderr if error else sys.stdout)
+    if "--notify" in sys.argv:
+        try:
+            subprocess.run(["notify-send", "L060ETX2 Writer", message], timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            # A missing notification service should not turn a valid ZIP into a failure.
+            pass
+
+
 if __name__ == "__main__":
     try:
         print("Packaging L060ETX2 Writer...", flush=True)
-        print(f"Created and verified {package()}")
+        report(f"Created and verified {package()}")
     except (OSError, BadZipFile, ValueError) as error:
-        print(f"Packaging failed. {error}", file=sys.stderr)
+        report(f"Packaging failed. {error}", error=True)
         sys.exit(1)
     finally:
         if "--pause" in sys.argv and sys.stdin.isatty():
