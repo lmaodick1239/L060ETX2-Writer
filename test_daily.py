@@ -663,12 +663,16 @@ class DailyScheduleTests(unittest.TestCase):
 
         fire_pages = build_pages(
             config,
-            DailySnapshot(weather_warnings=[("黃色火災危險警告", "warning"), ("紅色火災危險警告", "warning")]),
+            DailySnapshot(weather_warnings=[("黃色火災危險警告", "fire_yellow"), ("紅色火災危險警告", "fire_red")]),
             datetime(2026, 12, 20, 9, 0),
         )
+        warnings = [p for p in fire_pages if p.name.startswith("warning:")]
         self.assertEqual(
-            [(p.name, p.regions[0].text) for p in fire_pages if p.name.startswith("warning:")],
-            [("warning:1", "黃色火災危險警告"), ("warning:2", "紅色火災危險警告")],
+            [(p.name, [r.source for r in p.regions], p.regions[1].x, p.regions[1].w, p.regions[1].text) for p in warnings],
+            [
+                ("warning:1", ["Bitmap", "Text"], 16, 128, "黃色火災危險警告"),
+                ("warning:2", ["Bitmap", "Text"], 16, 128, "紅色火災危險警告"),
+            ],
         )
 
     def test_36b_west_kowloon_uses_short_chinese_destination(self):

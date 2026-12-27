@@ -121,7 +121,7 @@ def build_pages(config: DailyConfig, snapshot: DailySnapshot, now: datetime) -> 
                     if _contains_chinese(wtext):
                         if use_icons and _text_width(wtext) <= display.SIZE[0]:
                             eff = _section_effect(config, "weather")
-                            if _text_width(wtext) <= display.SIZE[0] - 18:
+                            if _text_width(wtext) <= display.SIZE[0] - 16:
                                 pages.append(_icon_page(f"warning:{warn_idx}", wtext, wicon or "warning", effect=eff, speed=speed, config=config))
                             else:
                                 pages.append(_page(f"warning:{warn_idx}", wtext, effect=eff, speed=speed, config=config))
@@ -661,7 +661,8 @@ def _icon_page(name: str, text: str, icon_key: str, effect: str | None = None,
     actual_speed = _section_speed(config, section, speed)
     frame = icon_frame(icon_key)
     icon_w = min(display.SIZE[0] - 1, max(1, display.unpack(frame).width))
-    gap = 2
+    text_w = _text_width(text)
+    gap = min(2, int(display.SIZE[0] - icon_w - text_w)) if icon_w + text_w <= display.SIZE[0] else 2
     label_base_x = icon_w + gap
     label_base_w = max(1, display.SIZE[0] - label_base_x)
     x, w = _apply_layout(label_base_x, label_base_w, align, indent)
